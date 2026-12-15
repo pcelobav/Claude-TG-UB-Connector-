@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tg-mcp",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "keep_vars": true,
+  // Secrets (npx wrangler secret put NAME):
+  //   MCP_TOKEN   — what Claude presents at /mcp (and you type on the OAuth page of a claude.ai connector)
+  //   RELAY_TOKEN — what the Hikka module presents at /mcp/ws
+  //   BOT_TOKEN   — optional: a bot from @BotFather for approval buttons and the audit log
+  // Optional vars below: PUBLIC_URL (a custom domain), BOT_LANG ("en" or "ru").
+  "vars": {
+    "BOT_LANG": "en"
+  },
+  // The relay: one Durable Object holds the modules' WebSockets.
+  "durable_objects": {
+    "bindings": [{ "name": "RELAY", "class_name": "TgRelay" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TgRelay"] }]
+}

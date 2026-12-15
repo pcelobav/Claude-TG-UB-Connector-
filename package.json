@@ -1,0 +1,23 @@
+{
+  "name": "claude-tg-ub-connector",
+  "version": "1.0.0",
+  "description": "Claude ↔ Telegram MCP connector that works through your Hikka userbot: a relay server (Cloudflare Workers or self-hosted Node.js) and the TgMcp module.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node src/node.js",
+    "dev:cf": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/*.test.mjs",
+    "check": "eslint src test"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "eslint": "^9.0.0",
+    "wrangler": "^4.0.0"
+  }
+}
