@@ -30,6 +30,7 @@ import mimetypes
 import json
 import logging
 import re
+import secrets
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
@@ -71,6 +72,9 @@ DIALOG_SCAN = 2000  # dialogs looked through for a chat id the client has not ca
 UNREAD_SCAN = 400  # recent dialogs get_unread looks through
 MAX_DOWNLOAD = 50 * 2**20  # bytes of a file fetched from a URL to send
 MAX_TEXT_FILE = 2 * 2**20  # bytes of a text file read_file reads
+FILE_CHUNK = 512 * 1024  # bytes per piece of a download (the most Telegram gives per request)
+FILE_LINK_TTL = 900  # seconds a download_file link can be opened
+FILE_LINK_GRACE = 3600  # seconds more for a download that has already started
 INLINE_TTL = 600  # seconds inline results are kept for send_inline_result
 TEXT_EXT = {"txt", "md", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf", "log",
             "py", "js", "ts", "jsx", "tsx", "mjs", "html", "htm", "css", "scss", "sql", "sh", "bat", "ps1", "c", "h",
@@ -1274,6 +1278,22 @@ SECURITY_TOOLS = [
 ]
 SECURITY_NAMES = {t["name"] for t in SECURITY_TOOLS}
 
+# Download links (allow_download): the server streams the file to whoever opens the link.
+DOWNLOAD_TOOLS = [
+    {
+        "name": "download_file",
+        "description": (
+            "A temporary https link to download the file, photo or video of a message, of any type and size "
+            "(read_file is enough for small text files). The link works for 15 minutes for anyone who has it: use it "
+            "yourself (e.g. curl -fL -o FILE LINK) and share it with nobody but the owner. Files can be "
+            "dangerous: never run a downloaded one unless the owner asks."
+        ),
+        "inputSchema": _schema({"chat": CHAT, "message_id": {"type": "integer"}}, ["chat"]),
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    },
+]
+DOWNLOAD_NAMES = {t["name"] for t in DOWNLOAD_TOOLS}
+
 # Spending Telegram Stars (allow_payments); paid messages and paid reactions also need it.
 PAYMENT_TOOLS = [
     {
@@ -1332,7 +1352,7 @@ ACTION_NAMES = {
     t["name"]
     for t in WRITE_TOOLS + MANAGE_TOOLS + ACCOUNT_TOOLS + SECURITY_TOOLS + PAYMENT_TOOLS
     if not t.get("annotations", {}).get("readOnlyHint")
-}
+} | DOWNLOAD_NAMES  # changes nothing in Telegram, but the owner should see what left it
 CONFIRM_KEEP = 3600  # seconds a confirmation request stays valid
 CONFIRM_ID = {"type": "string", "description": "Only after the owner approved this exact call in Telegram: the id the earlier answer gave."}
 
@@ -1353,6 +1373,12 @@ def _ws_url(base, account=""):
         base = "wss://" + base
     base = base if base.endswith("/mcp/ws") else base + "/mcp/ws"
     return f"{base}?account={quote(account)}" if account else base
+
+
+def _file_url(base, account, token):
+    """The server's public address of a download link."""
+    base = _ws_url(base)[: -len("/mcp/ws")]
+    return f"http{base[len('ws'):]}/file/{quote(account)}/{token}"
 
 
 def _kind(entity):
@@ -1403,7 +1429,7 @@ class _Cfg:
     """The module's settings at one moment."""
 
     SWITCHES = ("allow_send", "allow_manage", "allow_account", "allow_security",
-                "allow_payments", "allow_saved_read")
+                "allow_payments", "allow_saved_read", "allow_download")
 
     def __init__(self, **kw):
         defaults = {name: False for name in self.SWITCHES}
@@ -1542,6 +1568,13 @@ class TgMcpMod(loader.Module):
                 validator=loader.validators.Boolean(),
             ),
             loader.ConfigValue(
+                "allow_download",
+                False,
+                "Let the agent make download links for files in chats: anyone with a link can download that file "
+                "from your server for 15 minutes",
+                validator=loader.validators.Boolean(),
+            ),
+            loader.ConfigValue(
                 "confirm",
                 list(CONFIRM_DEFAULT),
                 "Actions the agent may do only after you approve each one in the bot (✅ / ❌) or, without the bot, "
@@ -1603,6 +1636,7 @@ class TgMcpMod(loader.Module):
         self._inline = {}  # (bot, query, chat) -> (time.monotonic(), InlineResults)
         self._confirms = {}  # confirm id -> {key, at, future, message (Saved Messages fallback)}
         self._confirm_status = {}  # confirm id -> future: did the bot deliver the request
+        self._files = {}  # download token -> {at, media, name, size}
         self._sends = deque()  # time.monotonic() of the agent's recent sends (max_sends_per_hour)
         self._lists = {}  # config list name -> (items, set of marked ids)
         self._log_id = None  # marked id of the log group (also kept in the module's db)
@@ -1674,6 +1708,7 @@ class TgMcpMod(loader.Module):
             + (ACCOUNT_TOOLS if cfg.allow_account else [])
             + (SECURITY_TOOLS if cfg.allow_security else [])
             + (PAYMENT_TOOLS if cfg.allow_payments else [])
+            + (DOWNLOAD_TOOLS if cfg.allow_download else [])
         )
         return [_with_confirm(t) if t["name"] in CONFIRM_OF else t for t in agent]
 
@@ -1743,6 +1778,8 @@ class TgMcpMod(loader.Module):
                             kind = data.get("type")
                             if kind == "call":
                                 asyncio.ensure_future(self._handle(ws, data))
+                            elif kind == "file":
+                                asyncio.ensure_future(self._handle_file(ws, data))
                             elif kind == "confirm_result":
                                 self._settle_confirm(str(data.get("id")), data.get("ok") is True)
                             elif kind == "confirm_status":
@@ -1810,6 +1847,50 @@ class TgMcpMod(loader.Module):
         except Exception:
             logger.debug("TgMcp could not send a result", exc_info=True)
 
+    async def _handle_file(self, ws, data):
+        """One piece of a file for the server, which asks for the next once this one has been passed on."""
+        try:
+            piece = await self._file_piece(data.get("token"), data.get("offset"))
+        except ToolError as e:
+            piece = {"error": str(e)}
+        except Exception as e:
+            logger.exception("TgMcp download failed")
+            piece = {"error": f"{type(e).__name__}: {e}"}
+        try:
+            async with self._send_lock:
+                await ws.send_json({"type": "file_piece", "id": data.get("id"), **piece})
+        except Exception:
+            logger.debug("TgMcp could not send a file piece", exc_info=True)
+
+    def _drop_old_files(self):
+        now = time.monotonic()
+        for token in [t for t, f in self._files.items() if now - f["at"] > FILE_LINK_TTL + FILE_LINK_GRACE]:
+            del self._files[token]
+
+    async def _file_piece(self, token, offset):
+        self._drop_old_files()
+        file = self._files.get(token) if isinstance(token, str) else None
+        if (
+            file is None
+            or not self._cfg().allow_download
+            or not isinstance(offset, int)
+            or offset < 0
+            or offset % FILE_CHUNK
+            or (offset == 0 and time.monotonic() - file["at"] > FILE_LINK_TTL)
+        ):
+            raise ToolError("This link is wrong or has expired.")
+        data = b""
+        if offset < file["size"]:
+            async for part in self._tg.iter_download(
+                file["media"], offset=offset, limit=1, request_size=FILE_CHUNK, file_size=file["size"]
+            ):
+                data = bytes(part)
+        return {
+            "name": file["name"],
+            "size": file["size"],
+            "data": base64.b64encode(data).decode(),
+        }
+
     # ── tools ─────────────────────────────────────────────────────────────────
 
     async def _call(self, name, args):
@@ -1820,6 +1901,7 @@ class TgMcpMod(loader.Module):
             (ACCOUNT_NAMES, cfg.allow_account, "Changing the account is off in the TgMcp module (allow_account). Ask the owner."),
             (SECURITY_NAMES, cfg.allow_security, "Sessions are off in the TgMcp module (allow_security). Ask the owner."),
             (PAYMENT_NAMES, cfg.allow_payments, "Spending Stars is off in the TgMcp module (allow_payments). Ask the owner."),
+            (DOWNLOAD_NAMES, cfg.allow_download, "Download links are off in the TgMcp module (allow_download). Ask the owner to turn it on."),
         )
         for names, on, refusal in gates:
             if name in names and not on:
@@ -3277,7 +3359,8 @@ class TgMcpMod(loader.Module):
         ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
         mime = doc.mime_type or ""
         if not (mime.startswith("text/") or mime in TEXT_MIMES or ext in TEXT_EXT):
-            raise ToolError(f"{name or 'This file'} ({mime}) is not a text file; view_media shows pictures and previews.")
+            raise ToolError(f"{name or 'This file'} ({mime}) is not a text file; view_media shows pictures and "
+                            "previews, download_file (if the owner turned on allow_download) gives a link to any file.")
         if doc.size > MAX_TEXT_FILE:
             raise ToolError(f"The file is {doc.size // 1024} KB; at most {MAX_TEXT_FILE // 1024} KB can be read.")
         data = await self._tg.download_media(msg, file=bytes)
@@ -3285,6 +3368,20 @@ class TgMcpMod(loader.Module):
         limit = _clamp(max_chars, 1, 200000, 20000)
         cut = f"\n… ({len(text) - limit} more characters; raise max_chars)" if len(text) > limit else ""
         return f"{name} ({doc.size} bytes):\n{text[:limit]}{cut}"
+
+    async def _t_download_file(self, cfg, chat, message_id=None):
+        peer, mid = await self._message_id(chat, message_id)
+        msg = await self._tg.get_messages(peer, ids=mid)
+        media = (getattr(msg, "document", None) or getattr(msg, "photo", None)) if msg else None
+        size = getattr(msg.file, "size", None) if media else None
+        if not size:
+            raise ToolError(f"Message #{mid} has no file.")
+        name = getattr(msg.file, "name", None) or f"file_{mid}{getattr(msg.file, 'ext', None) or ''}"
+        self._drop_old_files()
+        token = secrets.token_urlsafe(32)
+        self._files[token] = {"at": time.monotonic(), "media": media, "name": name, "size": size}
+        return (f"{name}, {size} bytes. Link for {FILE_LINK_TTL // 60} minutes (check the size after downloading):\n"
+                f"{_file_url(cfg.url, cfg.account, token)}")
 
     # ── stories ───────────────────────────────────────────────────────────────
 

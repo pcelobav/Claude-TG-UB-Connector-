@@ -51,6 +51,7 @@ Each group is turned on separately in the module's config (`.config TgMcp`). By 
 | Account | `allow_account` | `update_profile` (name, bio, username, photo, birthday, personal channel, emoji status incl. NFT, online), `set_privacy`, `manage_contacts` (add, delete, block, close friends) |
 | Sessions | `allow_security` | `list_sessions`, `terminate_session` (never the userbot's own) |
 | Stars | `allow_payments` | `send_gift`, `manage_gift` (show, hide, convert, upgrade, transfer), paid reactions and paid messages |
+| Downloads | `allow_download` | `download_file`: a temporary link to a file of any type and size, streamed through your server |
 
 The server adds one more tool, `userbot_status`, which shows the connected accounts.
 
@@ -77,6 +78,7 @@ invite links. Buttons under messages show up in `read_messages` as `[1 Yes] [2 N
 | `send_allowlist` | If set, the agent may write only to these chats (Saved Messages always) | — |
 | `max_sends_per_hour` | Cap on messages, files, forwards and stories per hour (0 = no cap) | 60 |
 | `allow_saved_read` | Let the agent read Saved Messages (otherwise it can only send there) | off |
+| `allow_download` | Let the agent make download links. Anyone who has a link can download that one file for 15 minutes; each link is logged | off |
 
 **The log group.** When the module first needs it, it creates a private group (only your account is in it), mutes
 it for good and moves it to the archive, so it never clutters your chat list or Saved Messages. Everything the

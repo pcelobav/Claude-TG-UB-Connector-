@@ -1,6 +1,7 @@
 // HTTP routes shared by both ways to run the server (src/worker.js on Cloudflare, src/node.js on your own machine):
 //   /mcp                      — the MCP endpoint (Streamable HTTP) for Claude
 //   /.well-known/*, /register, /authorize, /token — OAuth 2.1 for claude.ai connectors (src/oauth.js)
+//   /file/<account>/<token>   — a file from a chat, by a temporary download_file link
 //   /                         — a short "it works" page
 // The module's WebSocket (/mcp/ws) and the bot's webhook (/bot/*) are handled by each entry point itself.
 
@@ -25,7 +26,7 @@ const CORS_PREFLIGHT = {
   "Access-Control-Allow-Headers": "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Session-Id",
 };
 
-// relay: {status(), call(account, name, args)}. Returns a Response, or null when the path is not one of these routes.
+// relay: {status(), call(account, name, args), file(account, token)}. Returns a Response, or null when the path is not one of these routes.
 export async function handleHttp(request, { mcpToken, relay, publicUrl }) {
   const url = new URL(request.url);
   const origin = originOf(request, publicUrl);
@@ -38,6 +39,14 @@ export async function handleHttp(request, { mcpToken, relay, publicUrl }) {
       verifyToken: (t) => validAccessToken(mcpToken, t),
       resourceMetadata: resourceMetadataUrl(origin),
     });
+  }
+
+  // No other credentials: the random token in the link is the key, and the module checks it.
+  const file = /^\/file\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+  if (file && request.method === "GET") {
+    let account = "";
+    try { account = decodeURIComponent(file[1]); } catch { /* not an account name */ }
+    return relay.file(account, file[2]);
   }
 
   const oauth = await handleOAuth(request, { secret: mcpToken, origin });

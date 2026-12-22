@@ -14,8 +14,10 @@
 //                  {type:"result", id, content:[{type:"text", text} | {type:"image", data, mimeType}], isError}
 //                  {type:"confirm", id, text}  — a tool call that needs the owner's approval: the bot asks them
 //                  with ✅ / ❌ buttons (src/notifier.js)
+//                  {type:"file_piece", id, name, size, data (base64)} or {type:"file_piece", id, error}
 //                  {type:"audit", text}  — a log line about an action the agent took (sent to the owner silently)
 // Relay → module:  {type:"call", id, name, arguments}
+//                  {type:"file", id, token, offset}  — the next piece of a file somebody opened a download_file link to
 //                  {type:"confirm_status", id, delivered}  — whether the bot could show the request to the owner
 //                  {type:"confirm_result", id, ok}  — the owner pressed ✅ (ok) or ❌
 //
@@ -27,6 +29,7 @@ export const CALL_TIMEOUT_MS = 120_000;
 const MAX_TOOLS = 128;
 export const CONFIRM_TTL_MS = 60 * 60_000;
 export const CONFIRM_ID_RE = /^[0-9a-f]{8}$/;
+export const FILE_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
 export const ACCOUNT_RE = /^[\p{L}\p{N}_.-]{1,32}$/u;
 
 const json = (body, status = 200) =>
@@ -59,6 +62,27 @@ export function cleanContent(content) {
     }
     return [];
   });
+}
+
+function fromBase64(data) {
+  const s = atob(data);
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+
+const fileError = (text, status) => new Response(`${text}\n`, { status, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+
+// Always a download, never a page: the file is somebody else's and this origin also serves the OAuth page.
+function fileHeaders(name) {
+  const plain = name.replace(/[^\x20-\x7e]|["\\%]/g, "_");
+  const encoded = encodeURIComponent(name.toWellFormed?.() ?? name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return {
+    "Content-Type": "application/octet-stream",
+    "Content-Disposition": `attachment; filename="${plain}"; filename*=UTF-8''${encoded}`,
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+  };
 }
 
 export class TgRelay {
@@ -127,6 +151,10 @@ export class TgRelay {
       const { account, name, arguments: args } = await request.json();
       return json(await this.call(account, name, args || {}));
     }
+    if (url.pathname === "/file" && request.method === "POST") {
+      const { account, token } = await request.json();
+      return this.file(account, token);
+    }
     if (url.pathname === "/confirm" && request.method === "POST") {
       const { id, ok, from } = await request.json();
       return json(await this.answerConfirm(id, ok === true, from));
@@ -156,6 +184,11 @@ export class TgRelay {
     const ws = this.socket(account);
     if (!ws) return errorResult(`Account "${account}" is offline: its TgMcp module in Hikka is not connected. Ask the owner to check it (.mcp in Telegram).`);
     if (!all[account].tools.some((t) => t.name === name)) return errorResult(`Tool ${name} is not available on account "${account}".`);
+    return this.ask(ws, account, { type: "call", name, arguments: args });
+  }
+
+  // Sends one request down the account's socket and waits for the answer with the same id.
+  ask(ws, account, message) {
     const id = crypto.randomUUID();
     return new Promise((resolve) => {
       const timer = setTimeout(() => settle(errorResult(`Account "${account}" did not answer in ${Math.round(this.timeoutMs / 1000)} s.`)), this.timeoutMs);
@@ -166,11 +199,45 @@ export class TgRelay {
       };
       this.pending.set(id, { account, settle });
       try {
-        ws.send(JSON.stringify({ type: "call", id, name, arguments: args }));
+        ws.send(JSON.stringify({ ...message, id }));
       } catch (err) {
         settle(errorResult(`Could not reach account "${account}": ${err?.message || err}`));
       }
     });
+  }
+
+  // A download_file link was opened. The module made the token and checks it; the file is passed on piece by piece,
+  // each asked for only when the previous one has been taken, so it is never held here whole.
+  async file(account, token) {
+    if (!ACCOUNT_RE.test(account) || typeof token !== "string" || !FILE_TOKEN_RE.test(token)) return fileError("This link is wrong or has expired.", 404);
+    const ws = this.socket(account);
+    if (!ws) return fileError("This link is wrong, or its account is offline.", 404);
+    const piece = async (offset) => {
+      const got = await this.ask(ws, account, { type: "file", token, offset });
+      if (got.isError) throw new Error(got.content[0].text);
+      if (got.error) throw new Error(String(got.error));
+      return { name: String(got.name || "file"), size: got.size, bytes: fromBase64(got.data) };
+    };
+    let next;
+    try {
+      next = await piece(0);
+    } catch (err) {
+      return fileError(err.message, 404);
+    }
+    const { name, size } = next;
+    let sent = 0;
+    const body = new ReadableStream({
+      async pull(controller) {
+        const { bytes } = next || (await piece(sent));
+        next = null;
+        sent += bytes.length;
+        // An error breaks the connection off, so a short file is never taken for a whole one.
+        if (!bytes.length || sent > size) throw new Error(`Bad piece of a file at ${sent} of ${size} bytes`);
+        controller.enqueue(bytes);
+        if (sent === size) controller.close();
+      },
+    });
+    return new Response(body, { headers: fileHeaders(name) });
   }
 
   // Passes a module report to the notifier, for the owner: the Telegram account itself (its user id). Returns the
@@ -250,6 +317,8 @@ export class TgRelay {
       await this.confirm(ws, account, msg);
     } else if (msg?.type === "audit" && typeof msg.text === "string" && msg.text.trim()) {
       await this.report(account, "onAudit", (ownerId) => ({ ownerId, account, text: msg.text.slice(0, 3500) }));
+    } else if (msg?.type === "file_piece" && typeof msg.id === "string") {
+      this.pending.get(msg.id)?.settle(msg);
     } else if (msg?.type === "result" && typeof msg.id === "string") {
       this.pending.get(msg.id)?.settle({ content: cleanContent(msg.content), isError: !!msg.isError });
     }

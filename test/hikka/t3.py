@@ -1,4 +1,4 @@
-import asyncio, io
+import asyncio, base64, io
 from types import SimpleNamespace as NS
 from datetime import datetime, timezone, timedelta
 from telethon.tl import types as T, functions as F
@@ -128,6 +128,39 @@ async def main():
     try: await m._t_read_file(cfg, "@durov", message_id=81); raise SystemExit("zip read")
     except M.ToolError: pass
     print("read_file ok")
+
+    # download_file: off by default; then a link whose pieces add up to the file
+    try: await m._call("download_file", {"chat": "@durov", "message_id": 81}); raise SystemExit("download without allow_download")
+    except M.ToolError as e: assert "allow_download" in str(e)
+    blob = bytes(range(256)) * 4096  # 1 MB
+    blob += b"tail"
+    async def iter_download(media, offset=0, limit=None, request_size=None, file_size=None):
+        assert media is HIST[80].document and limit == 1 and file_size == len(blob)
+        yield memoryview(blob)[offset:offset + request_size]
+    m._tg.iter_download = iter_download
+    HIST[80].file = NS(name="a.zip", size=len(blob))
+    m.config.update(allow_download=True, server_url="https://relay.example/", account_name="личный", audit_log=False)
+    assert "download_file" in [t["name"] for t in m._tools(m._cfg())]
+    out = await m._call("download_file", {"chat": "@durov", "message_id": 81})
+    link = out.splitlines()[-1]
+    assert link.startswith("https://relay.example/file/%D0%BB") and str(len(blob)) in out, out
+    token = link.rsplit("/", 1)[-1]
+    assert len(token) == 43
+    got = b""
+    while len(got) < len(blob):
+        piece = await m._file_piece(token, len(got))
+        assert piece["name"] == "a.zip" and piece["size"] == len(blob)
+        got += base64.b64decode(piece["data"])
+    assert got == blob
+    async def refused(tok, offset=0):
+        try: await m._file_piece(tok, offset)
+        except M.ToolError: return True
+    assert await refused("x" * 43) and await refused(None) and await refused(token, 5) and await refused(token, -M.FILE_CHUNK)
+    m._files[token]["at"] -= M.FILE_LINK_TTL + 1
+    assert await refused(token) and not await refused(token, M.FILE_CHUNK), "expired links only finish what they began"
+    m.config.update(allow_download=False)
+    assert await refused(token, M.FILE_CHUNK), "turning the switch off kills open links"
+    print("download_file ok")
 
     # folders
     existing = T.DialogFilter(id=2, title=T.TextWithEntities(text="Work", entities=[]), pinned_peers=[], include_peers=[T.InputPeerUser(5, 0)], exclude_peers=[], groups=True)

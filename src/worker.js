@@ -25,6 +25,7 @@ export function relayClient(namespace) {
   return {
     status: async () => (await stub().fetch("https://relay/status")).json(),
     call: (account, name, args) => post("/call", { account, name, arguments: args }),
+    file: (account, token) => stub().fetch("https://relay/file", { method: "POST", body: JSON.stringify({ account, token }) }),
     confirm: (id, ok, from) => post("/confirm", { id, ok, from }),
     connect: (request) => stub().fetch(new Request(`https://relay/ws${new URL(request.url).search}`, request)),
   };

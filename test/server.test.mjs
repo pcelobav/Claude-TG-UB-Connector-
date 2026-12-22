@@ -80,3 +80,36 @@ test("self-hosted: .env values fill only what the environment does not set", () 
   loadDotEnv(file, env);
   assert.deepEqual(env, { PORT: "2", MCP_TOKEN: "from-file", RELAY_TOKEN: "quoted" });
 });
+
+test("self-hosted: a download link streams the whole file, and a broken one never looks complete", async () => {
+  const { app, base } = await boot();
+  const piece = 512 * 1024, blob = Buffer.alloc(piece * 2 + 7, "abcdefg"), good = "g".repeat(43), broken = "b".repeat(43);
+  try {
+    const m = module(base, { account: encodeURIComponent("личный") });
+    await m.open;
+    m.ws.on("message", (d) => {
+      const { type, id, token, offset } = JSON.parse(d.toString());
+      if (type !== "file") return;
+      const answer = ![good, broken].includes(token) ? { error: "This link is wrong or has expired." }
+        : token === broken && offset ? { error: "Telegram is down" }
+          : { name: 'мод "1".exe', size: blob.length, data: blob.subarray(offset, offset + piece).toString("base64") };
+      m.ws.send(JSON.stringify({ type: "file_piece", id, ...answer }));
+    });
+    const url = (token, account = "личный") => `${base}/file/${encodeURIComponent(account)}/${token}`;
+    const res = await fetch(url(good));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "application/octet-stream");
+    assert.match(res.headers.get("content-disposition"), /^attachment; filename="___ _1_.exe"; filename\*=UTF-8''%D0%BC/);
+    assert.ok(Buffer.from(await res.arrayBuffer()).equals(blob));
+    assert.equal(m.got.filter((g) => g.type === "file").length, 3);
+
+    await assert.rejects(fetch(url(broken)).then((r) => r.arrayBuffer()));
+    assert.equal((await fetch(url("x".repeat(43)))).status, 404);
+    assert.equal((await fetch(url("short"))).status, 404);
+    assert.equal((await fetch(url(good, "other"))).status, 404);
+    assert.equal((await fetch(`${base}/file/%ff/${good}`)).status, 404);
+    m.ws.close();
+  } finally {
+    await app.close();
+  }
+});

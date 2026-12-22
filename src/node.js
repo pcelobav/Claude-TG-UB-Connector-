@@ -13,6 +13,8 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { ACCOUNT_RE, TgRelay } from "./relay.js";
@@ -73,7 +75,8 @@ async function send(res, response) {
   const headers = {};
   response.headers.forEach((v, k) => { headers[k] = v; });
   res.writeHead(response.status, headers);
-  res.end(Buffer.from(await response.arrayBuffer()));
+  if (response.body) await pipeline(Readable.fromWeb(response.body), res);
+  else res.end();
 }
 
 // Long polling for the approval bot: no public address needed for it.
@@ -99,7 +102,7 @@ export function startServer(env = process.env, { log = console } = {}) {
   const dataDir = path.resolve(ROOT, env.DATA_DIR || "data");
   const ctx = nodeContext(new FileStorage(path.join(dataDir, "relay.json")));
   const relay = new TgRelay(ctx);
-  const api = { status: () => relay.status(), call: (a, n, args) => relay.call(a, n, args) };
+  const api = { status: () => relay.status(), call: (a, n, args) => relay.call(a, n, args), file: (a, t) => relay.file(a, t) };
   const stop = { stopped: false };
 
   if (env.BOT_TOKEN) {
@@ -114,8 +117,10 @@ export function startServer(env = process.env, { log = console } = {}) {
       const response = await handleHttp(request, { mcpToken: env.MCP_TOKEN, relay: api, publicUrl: env.PUBLIC_URL });
       await send(res, response || new Response("Not found", { status: 404 }));
     } catch (err) {
+      if (err?.code === "ERR_STREAM_PREMATURE_CLOSE") return; // the client went away
       log.error("[http]", err?.stack || err);
-      if (!res.headersSent) res.writeHead(500);
+      if (res.headersSent) return res.destroy();
+      res.writeHead(500);
       res.end("internal error");
     }
   });
